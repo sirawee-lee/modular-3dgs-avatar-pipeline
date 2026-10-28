@@ -21,6 +21,11 @@ Bus operations (one JSON header per connection, "bus_op" selects the verb):
   {"bus_op": "pull", "run_id", "stage", "timeout"}         -> framed payload back,
       or a BUS_ERROR_MARKER length prefix + framed JSON {"error": ...} on timeout
 
+Per-frame streaming (--frame-pipeline) uses a separate FIFO verb pair:
+  {"bus_op": "seq_push", "run_id", "stage"} + framed item  -> one ack byte back
+  {"bus_op": "seq_pull", "run_id", "stage", "timeout"}     -> next item (an empty
+      frame = end of stream), or a BUS_ERROR_MARKER timeout error as for "pull"
+
 By default, each pipeline stage hands data to the next purely through the bus
 -- no intermediate .npy/.npz files on disk. Pass archive=True/archive_path=...
 to push() to *also* keep the conventional on-disk copy (this is what
@@ -131,20 +136,9 @@ def push(
             raise BusError(f"push(run_id={run_id!r}, stage={stage!r}): broker did not ack")
 
 
-def pull(
-    run_id: str,
-    stage: str,
-    *,
-    timeout: float = 60.0,
-    host: str = "127.0.0.1",
-    port: int = 9977,
-    connect_timeout: float = 10.0,
-) -> bytes:
-    """Blocks until (run_id, stage)'s producer has push()ed, or `timeout`
-    seconds elapse -- whichever comes first. Raises BusTimeoutError on
-    timeout, BusError on any other bus/connection failure."""
+def _pull_op(op, run_id, stage, timeout, host, port, connect_timeout) -> bytes:
     with socket.create_connection((host, port), timeout=timeout + connect_timeout) as sock:
-        _send_header(sock, {"bus_op": "pull", "run_id": run_id, "stage": stage, "timeout": timeout})
+        _send_header(sock, {"bus_op": op, "run_id": run_id, "stage": stage, "timeout": timeout})
         try:
             payload = _recv_framed(sock)
         except _BusErrorMarker:
@@ -157,11 +151,75 @@ def pull(
                     pass
             error_text = message.get("error", "unknown broker error")
             if "timeout" in error_text:
-                raise BusTimeoutError(f"pull(run_id={run_id!r}, stage={stage!r}): {error_text}")
-            raise BusError(f"pull(run_id={run_id!r}, stage={stage!r}): {error_text}")
+                raise BusTimeoutError(f"{op}(run_id={run_id!r}, stage={stage!r}): {error_text}")
+            raise BusError(f"{op}(run_id={run_id!r}, stage={stage!r}): {error_text}")
         if payload is None:
-            raise BusError(f"pull(run_id={run_id!r}, stage={stage!r}): connection closed before payload arrived")
+            raise BusError(f"{op}(run_id={run_id!r}, stage={stage!r}): connection closed before payload arrived")
         return payload
+
+
+def pull(
+    run_id: str,
+    stage: str,
+    *,
+    timeout: float = 60.0,
+    host: str = "127.0.0.1",
+    port: int = 9977,
+    connect_timeout: float = 10.0,
+) -> bytes:
+    """Blocks until (run_id, stage)'s producer has push()ed, or `timeout`
+    seconds elapse -- whichever comes first. Raises BusTimeoutError on
+    timeout, BusError on any other bus/connection failure."""
+    return _pull_op("pull", run_id, stage, timeout, host, port, connect_timeout)
+
+
+def seq_push(
+    run_id: str,
+    stage: str,
+    payload: bytes,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 9977,
+    connect_timeout: float = 10.0,
+) -> None:
+    """Append one item to the (run_id, stage) FIFO (--frame-pipeline: one item
+    per frame). Items are delivered once, in order, to a seq_pull() consumer.
+    Finish a stream with seq_end(); an empty payload is the EOS marker, so
+    real items must be non-empty."""
+    if not payload:
+        raise ValueError("seq_push: empty payload is reserved for end-of-stream; use seq_end()")
+    _seq_push(run_id, stage, payload, host, port, connect_timeout)
+
+
+def seq_end(run_id: str, stage: str, *, host: str = "127.0.0.1", port: int = 9977,
+            connect_timeout: float = 10.0) -> None:
+    """Mark the (run_id, stage) stream finished."""
+    _seq_push(run_id, stage, b"", host, port, connect_timeout)
+
+
+def _seq_push(run_id, stage, payload, host, port, connect_timeout) -> None:
+    with socket.create_connection((host, port), timeout=connect_timeout) as sock:
+        sock.settimeout(None)
+        _send_header(sock, {"bus_op": "seq_push", "run_id": run_id, "stage": stage})
+        _send_framed(sock, payload)
+        if sock.recv(1) != b"\x01":
+            raise BusError(f"seq_push(run_id={run_id!r}, stage={stage!r}): broker did not ack")
+
+
+def seq_pull(
+    run_id: str,
+    stage: str,
+    *,
+    timeout: float = 60.0,
+    host: str = "127.0.0.1",
+    port: int = 9977,
+    connect_timeout: float = 10.0,
+) -> Optional[bytes]:
+    """Next item of the (run_id, stage) stream, blocking up to `timeout`
+    seconds; None once the producer has called seq_end() and the queue is
+    drained."""
+    payload = _pull_op("seq_pull", run_id, stage, timeout, host, port, connect_timeout)
+    return payload or None
 
 
 def push_file(

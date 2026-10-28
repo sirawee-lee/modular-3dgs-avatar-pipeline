@@ -36,6 +36,9 @@ cfg.stream_live = False  # push each rendered anim frame to a live GStreamer/HLS
 cfg.stream_host = '127.0.0.1'
 cfg.stream_port = 9977
 cfg.stream_segment_duration = 1.0  # seconds per HLS segment
+cfg.save_video = True  # False = pure live streaming, nothing written to disk: no per-frame PNGs, no
+                       # .ply files, no final mp4. Only makes sense with stream_live=True, otherwise
+                       # rendered frames are simply discarded.
 
 # pipeline bus (see scripts/pipeline_bus.py + scripts/gst_stream_server.py): pull
 # the rotated custom-motion npz from the broker instead of custom_motion_path on
@@ -43,10 +46,24 @@ cfg.stream_segment_duration = 1.0  # seconds per HLS segment
 # Reuses stream_host/stream_port above as the bus endpoint (same broker process).
 cfg.custom_motion_bus_stage = ''    # e.g. "rotated_motion"; empty = use custom_motion_path instead
 cfg.custom_motion_bus_run_id = ''
+# --frame-pipeline: the motion is a per-frame stream on the bus (header item, then one item per
+# frame, see scripts/pipeline_bus.py seq_pull) instead of one npz; takes precedence over
+# custom_motion_bus_stage. The anim dataset then pulls frames lazily as the render loop asks.
+cfg.custom_motion_seq_stage = ''
 cfg.bus_pull_timeout = 120.0
+# --overlap mode (run_text2hugs.py): HUGS is launched before its motion exists, so
+# build the anim dataset (which pulls the motion from the bus) only when animate()
+# starts, after the checkpoint load + validation have finished.
+cfg.defer_anim_dataset = False
 
 # per-stage read/compute/write phase timing (see scripts/pipeline_profiling.py)
-cfg.phase_timing_out = ''  # path to write animate()'s phase_timing JSON to; empty = disabled
+cfg.phase_timing_out = ''  # path to write animate()'s phase_timing JSON to (aggregate across all frames); empty = disabled
+
+# per-frame timing (see hugs/trainer/gs_trainer.py::animate()): one row per rendered frame, instead of
+# phase_timing_out's totals summed across the whole clip.
+cfg.frame_timing_out = ''       # path to write a frame_timing.csv row per frame; empty = disabled
+cfg.stage3_start_epoch = 0.0    # epoch timestamp of when MDM (stage 3) started (run_text2hugs.py), used to
+                                 # compute each frame's "time since MDM started" column; 0 = unknown/omitted
 
 # human dataset configuration
 cfg.dataset = OmegaConf.create()

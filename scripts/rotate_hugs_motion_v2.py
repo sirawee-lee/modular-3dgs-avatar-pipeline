@@ -26,7 +26,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pipeline_profiling import PhaseTimer  # noqa: E402
+from pipeline_profiling import PhaseTimer, mark_ready  # noqa: E402
 
 
 def axis_angle_to_rotmat(aa, eps=1e-8):
@@ -163,6 +163,7 @@ def main():
 
     phases = PhaseTimer() if args.phase_timing_out else None
 
+    mark_ready()  # init (interpreter start, imports) done; real work starts here
     with (phases.phase("read") if phases else contextlib.nullcontext()):
         if args.bus_pull:
             payload = bus.pull(args.bus_run_id, args.bus_pull, timeout=args.bus_timeout,

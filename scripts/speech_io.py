@@ -249,20 +249,149 @@ def record_audio(
     return wav_path
 
 
+# Per-word compute-time record of the most recent transcribe() call, so callers
+# (run_text2hugs.py) can write it to CSV without changing transcribe()'s return type.
+last_stt_timing: Optional[dict] = None
+
+
+def _decode_with_word_timing(model, audio_path: Path):
+    """Single-window Whisper decode that records when each word's last token
+    became available, in seconds of *compute* (wall-clock) since decoding began.
+
+    Whisper's decoder is autoregressive: it emits one token per step, and a
+    word is one or more tokens. A LogitFilter is called once per step, so a
+    filter that stamps perf_counter() acts as a per-token stopwatch. The first
+    word's time includes the encoder pass and language detection (a fixed cost);
+    later words only add decoder steps.
+    """
+    import time
+
+    import torch
+    import whisper
+    from whisper.decoding import DecodingOptions, DecodingTask, LogitFilter
+
+    class _StepTimer(LogitFilter):
+        def __init__(self):
+            self.t = []
+
+        def apply(self, logits, tokens):
+            if logits.is_cuda:
+                torch.cuda.synchronize()  # CUDA is async; without this the stamps are meaningless
+            self.t.append(time.perf_counter())
+
+    audio = whisper.load_audio(str(audio_path))
+    mel = whisper.log_mel_spectrogram(audio, model.dims.n_mels).to(model.device)
+    mel = whisper.pad_or_trim(mel, whisper.audio.N_FRAMES)
+
+    task = DecodingTask(model, DecodingOptions(without_timestamps=True, fp16=(model.device.type == "cuda")))
+    timer = _StepTimer()
+    task.logit_filters.append(timer)
+
+    if model.device.type == "cuda":
+        torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    result = task.run(mel.unsqueeze(0))[0]
+    if model.device.type == "cuda":
+        torch.cuda.synchronize()
+    total_s = time.perf_counter() - t0
+
+    # Group token ids into words (a token starting with a space begins a new word),
+    # decoding per word so multi-byte characters split across tokens stay intact.
+    tok = task.tokenizer
+    words, cur_ids, cur_t = [], [], None
+    for token_id, t in zip(result.tokens, timer.t):
+        if cur_ids and tok.decode([token_id]).startswith(" "):
+            words.append((tok.decode(cur_ids).strip(), len(cur_ids), cur_t - t0))
+            cur_ids = []
+        cur_ids.append(token_id)
+        cur_t = t
+    if cur_ids:
+        words.append((tok.decode(cur_ids).strip(), len(cur_ids), cur_t - t0))
+
+    rows, prev = [], 0.0
+    for i, (w, n_tok, ready) in enumerate(words):
+        rows.append({"word_idx": i, "word": w, "n_tokens": n_tok,
+                     "ready_at_s": ready, "delta_s": ready - prev})
+        prev = ready
+    return result.text.strip(), rows, total_s
+
+
 def transcribe(audio_path: Path, model_size: str = "base") -> str:
     """Transcribe an audio file with Whisper and return the text.
 
     Accepts any format ffmpeg can decode (wav, webm, ogg, mp3, etc.).
+    Also fills ``last_stt_timing`` with per-word compute times (see
+    save_stt_timing_csv). Audio longer than one 30 s window falls back to
+    model.transcribe() and records only the total time.
     """
+    global last_stt_timing
+    import time
+
     import whisper
 
+    t_load = time.perf_counter()
     print(f"[STT] Loading Whisper '{model_size}' model...")
     model = whisper.load_model(model_size)
+    load_s = time.perf_counter() - t_load
+
     print(f"[STT] Transcribing {audio_path.name}...")
-    result = model.transcribe(str(audio_path))
-    text = result["text"].strip()
-    print(f"[STT] Transcription: {text!r}")
+    audio_s = len(whisper.load_audio(str(audio_path))) / whisper.audio.SAMPLE_RATE
+    if audio_s <= whisper.audio.CHUNK_LENGTH:
+        text, rows, total_s = _decode_with_word_timing(model, audio_path)
+    else:
+        print(f"[STT] Audio is {audio_s:.1f}s (> {whisper.audio.CHUNK_LENGTH}s window): "
+              "per-word timing unavailable, recording total time only.")
+        t0 = time.perf_counter()
+        text = model.transcribe(str(audio_path))["text"].strip()
+        total_s, rows = time.perf_counter() - t0, []
+
+    last_stt_timing = {
+        "audio_file": audio_path.name, "model": model_size, "device": str(model.device),
+        "audio_duration_s": audio_s, "model_load_s": load_s,
+        "transcribe_total_s": total_s, "words": rows,
+    }
+    print(f"[STT] Transcription: {text!r}  ({total_s:.3f}s compute for {audio_s:.1f}s audio)")
     return text
+
+
+def save_stt_timing_csv(run_dir: Path, summary_csv: Optional[Path] = None) -> Optional[Path]:
+    """Write last_stt_timing to <run_dir>/stt_word_timing.csv (one row per word).
+
+    If ``summary_csv`` is given, also append one row for this run to it, so runs
+    can be compared in a single file. Returns the per-run CSV path, or None if
+    there is no timing (e.g. plain --prompt input).
+    """
+    import csv
+
+    t = last_stt_timing
+    if not t:
+        return None
+    run_dir = Path(run_dir)
+    out = run_dir / "stt_word_timing.csv"
+    cols = ["word_idx", "word", "n_tokens", "ready_at_s", "delta_s"]
+    with open(out, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        for r in t["words"]:
+            w.writerow({k: (round(v, 4) if isinstance(v, float) else v) for k, v in r.items()})
+
+    if summary_csv:
+        summary_csv = Path(summary_csv)
+        new = not summary_csv.exists()
+        words = t["words"]
+        with open(summary_csv, "a", newline="") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(["run", "audio_file", "model", "device", "audio_duration_s",
+                            "n_words", "model_load_s", "first_word_s",
+                            "mean_next_word_s", "transcribe_total_s"])
+            rest = [r["delta_s"] for r in words[1:]]
+            w.writerow([run_dir.name, t["audio_file"], t["model"], t["device"],
+                        round(t["audio_duration_s"], 2), len(words), round(t["model_load_s"], 3),
+                        round(words[0]["ready_at_s"], 4) if words else "",
+                        round(sum(rest) / len(rest), 4) if rest else "",
+                        round(t["transcribe_total_s"], 4)])
+    return out
 
 
 def record_and_transcribe(
@@ -322,6 +451,20 @@ _REFINE_SYSTEM = (
 )
 
 
+# Accumulated Ollama model-load time (seconds) across normalize_prompt/refine_prompt
+# calls, from the "load_duration" field of Ollama's response. ~0 if the model is
+# already resident in Ollama; run_text2hugs.py resets it before stage 2.
+last_llm_timing: dict = {"load_s": 0.0}
+
+
+def _record_llm_load(response) -> None:
+    try:
+        ns = response["load_duration"]
+    except (KeyError, TypeError):
+        return
+    last_llm_timing["load_s"] += (ns or 0) / 1e9
+
+
 def normalize_prompt(
     raw_text: str,
     model: str = "llama3.2",
@@ -348,6 +491,7 @@ def normalize_prompt(
                 {"role": "user", "content": raw_text},
             ],
         )
+        _record_llm_load(response)
         normalized = response["message"]["content"].strip().strip('"').strip("'")
         # Hard guarantee: output must start with "a person"
         if not normalized.lower().startswith("a person"):
@@ -394,6 +538,7 @@ def refine_prompt(
                 {"role": "user", "content": raw_text},
             ],
         )
+        _record_llm_load(response)
         refined = response["message"]["content"].strip().strip('"').strip("'")
         print(f"[LLM] Raw Whisper:    {raw_text!r}")
         print(f"[LLM] Refined prompt: {refined!r}")

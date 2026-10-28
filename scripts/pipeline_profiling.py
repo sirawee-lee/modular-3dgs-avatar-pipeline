@@ -28,6 +28,33 @@ except ImportError:
     psutil = None
 
 
+def mark_ready() -> None:
+    """Call once, at the point a subprocess stage finishes initialization (imports,
+    model/checkpoint loading) and is about to start its real work. Writes the epoch
+    time to the file named by $PIPELINE_READY_FILE, which run_text2hugs.py's
+    run_command() sets per subprocess; init time = this epoch - the launch epoch.
+    No-op when the variable is unset (script run standalone).
+    """
+    import os
+    path = os.environ.get("PIPELINE_READY_FILE")
+    if path:
+        with open(path, "w") as f:
+            f.write(repr(time.time()))
+
+
+def mark_started() -> None:
+    """Call once, when a stage has received its input and begins its real work.
+    Only needed for stages launched before their input exists (--overlap): the gap
+    between mark_ready() and mark_started() is reported as the stage's idle 'wait'.
+    Stages that don't call it have wait = 0. Written to $PIPELINE_START_FILE.
+    """
+    import os
+    path = os.environ.get("PIPELINE_START_FILE")
+    if path:
+        with open(path, "w") as f:
+            f.write(repr(time.time()))
+
+
 class PhaseTimer:
     """Accumulates named phases (e.g. 'read' / 'compute' / 'write') across
     repeated calls -- durations SUM, they don't overwrite. This matters for
@@ -221,6 +248,21 @@ def merge_phase_dicts(phase_dicts) -> Optional[Dict[str, float]]:
         if not d:
             continue
         for k, v in d.items():
+            merged[k] = merged.get(k, 0.0) + v
+    return merged or None
+
+
+def merge_cpu_time_dicts(cpu_time_dicts) -> Optional[Dict[str, float]]:
+    """Sum 'user_s'/'sys_s' CPU-seconds across several subprocess CPU-time
+    measurements (run_command()'s RUSAGE_CHILDREN diff in run_text2hugs.py)
+    -- same multi-subprocess-per-stage situation as merge_phase_dicts above."""
+    merged: Dict[str, float] = {}
+    for d in cpu_time_dicts:
+        if not d:
+            continue
+        for k, v in d.items():
+            if v is None:
+                continue
             merged[k] = merged.get(k, 0.0) + v
     return merged or None
 

@@ -4,8 +4,10 @@
 #
 
 import os
+import csv
 import glob
 import shutil
+import time
 import contextlib
 import torch
 import itertools
@@ -82,7 +84,10 @@ class GaussianTrainer():
         if not cfg.eval:
             self.train_dataset = get_train_dataset(cfg)
         self.val_dataset = get_val_dataset(cfg)
-        self.anim_dataset = get_anim_dataset(cfg)
+        self._anim_dataset = None
+        self._anim_dataset_built = False
+        if not getattr(cfg, 'defer_anim_dataset', False):
+            self.anim_dataset = get_anim_dataset(cfg)
         
         self.eval_metrics = {}
         self.lpips = LPIPS(net="alex", pretrained=True).to('cuda')
@@ -552,17 +557,50 @@ class GaussianTrainer():
         
         torch.save(metrics, f'{self.cfg.logdir}/val/eval_{iter_s}.pth')
     
+    @property
+    def anim_dataset(self):
+        # Built on first access when cfg.defer_anim_dataset is set (--overlap mode):
+        # the build blocks on the pipeline bus until the motion has been pushed.
+        if not self._anim_dataset_built:
+            self._anim_dataset = get_anim_dataset(self.cfg)
+            self._anim_dataset_built = True
+        return self._anim_dataset
+
+    @anim_dataset.setter
+    def anim_dataset(self, value):
+        self._anim_dataset = value
+        self._anim_dataset_built = True
+
     @torch.no_grad()
     def animate(self, iter=None, keep_images=False):
+        import sys as _sys
+        from pathlib import Path as _P
+        _scripts = str(_P(__file__).resolve().parents[2] / 'scripts')
+        if _scripts not in _sys.path:
+            _sys.path.insert(0, _scripts)
+        from pipeline_profiling import mark_ready, mark_started
+        deferred = getattr(self.cfg, 'defer_anim_dataset', False)
+        if deferred:
+            mark_ready()  # init (checkpoint load, validation) is done; next line waits for the motion
+
         if self.anim_dataset is None:
             logger.info("No animation dataset found")
             return 0
-        
+
         iter_s = 'final' if iter is None else f'{iter:06d}'
         if self.human_gs:
             self.human_gs.eval()
-        
-        os.makedirs(f'{self.cfg.logdir}/anim/', exist_ok=True)
+
+        # save_video=False: pure streaming, nothing touches disk -- no PNGs,
+        # no .ply, no mp4. Only makes sense combined with stream_live=True
+        # (otherwise every rendered frame is simply discarded).
+        save_video = getattr(self.cfg, 'save_video', True)
+        if not save_video and not getattr(self.cfg, 'stream_live', False):
+            logger.warning("save_video=False and stream_live=False: every rendered frame will be "
+                            "discarded, nothing will be saved or streamed")
+
+        if save_video:
+            os.makedirs(f'{self.cfg.logdir}/anim/', exist_ok=True)
 
         k = getattr(self.cfg, 'anim_subsample_k', 1)
         anim_fps = 20  # must match the fps passed to create_video() below
@@ -586,16 +624,38 @@ class GaussianTrainer():
             from pipeline_profiling import PhaseTimer
             phases = PhaseTimer()
 
+        # Per-frame timing (one row per frame, as opposed to phase_timing_out's
+        # totals summed across the whole clip above) -- only when the
+        # orchestrator asked for it via cfg.frame_timing_out. Tracks wall-clock
+        # (time.perf_counter) and CPU time (time.process_time) separately: on
+        # GPU-bound work the two diverge a lot, since the CPU is mostly idle
+        # waiting on CUDA rather than actually computing.
+        frame_timing_out = getattr(self.cfg, 'frame_timing_out', '')
+        stage3_start_epoch = getattr(self.cfg, 'stage3_start_epoch', 0.0) or 0.0
+        frame_rows = [] if frame_timing_out else None
+
         # Iterate by explicit index (rather than `for data in self.anim_dataset`)
         # so subsampled-out frames (idx % k != 0) are never fetched at all, and
         # so the fetch itself (self.anim_dataset[idx]) can be timed as its own
         # 'read' phase below.
-        for idx in tqdm(range(0, len(self.anim_dataset), k), desc="Animation"):
+        # Init (checkpoint load, dataset/motion pull, model setup) ends here; the
+        # frame loop below is the stage's runtime. See pipeline_profiling.mark_ready.
+        if not deferred:
+            mark_ready()
+        mark_started()
+
+        for frame_num, idx in enumerate(tqdm(range(0, len(self.anim_dataset), k), desc="Animation")):
+            frame_wall_t0 = time.perf_counter()
+            frame_cpu_t0 = time.process_time()
+
+            read_t0 = time.perf_counter()
             with (phases.phase('read') if phases else contextlib.nullcontext()):
                 data = self.anim_dataset[idx]
+            read_s = time.perf_counter() - read_t0
 
             human_gs_out, scene_gs_out = None, None
 
+            compute_t0 = time.perf_counter()
             with (phases.phase('compute') if phases else contextlib.nullcontext()):
                 if self.human_gs:
                     ext_tfs = (data['manual_trans'], data['manual_rotmat'], data['manual_scale'])
@@ -622,7 +682,9 @@ class GaussianTrainer():
                 )
 
                 image = render_pkg["render"]
+            compute_s = time.perf_counter() - compute_t0
 
+            write_t0 = time.perf_counter()
             with (phases.phase('write') if phases else contextlib.nullcontext()):
                 if getattr(self.cfg, 'stream_live', False) and streamer is None:
                     from hugs.utils.gst_stream import FrameStreamClient
@@ -642,11 +704,28 @@ class GaussianTrainer():
                     pushed_frames += 1
                     streamer.push_frame(image)
 
-                torchvision.utils.save_image(image, f'{self.cfg.logdir}/anim/{idx:05d}.png')
+                if save_video:
+                    torchvision.utils.save_image(image, f'{self.cfg.logdir}/anim/{idx:05d}.png')
 
-                if self.cfg.save_anim_ply and human_gs_out is not None:
-                    os.makedirs(f'{self.cfg.logdir}/anim_ply/', exist_ok=True)
-                    save_posed_ply(human_gs_out, f'{self.cfg.logdir}/anim_ply/{idx:05d}_splat.ply')
+                    if self.cfg.save_anim_ply and human_gs_out is not None:
+                        os.makedirs(f'{self.cfg.logdir}/anim_ply/', exist_ok=True)
+                        save_posed_ply(human_gs_out, f'{self.cfg.logdir}/anim_ply/{idx:05d}_splat.ply')
+            write_s = time.perf_counter() - write_t0
+
+            if frame_rows is not None:
+                frame_epoch_end = time.time()
+                frame_rows.append({
+                    'frame_num':       frame_num,
+                    'dataset_idx':     idx,
+                    'read_s':          round(read_s, 4),
+                    'compute_s':       round(compute_s, 4),
+                    'write_s':         round(write_s, 4),
+                    'frame_wall_s':    round(time.perf_counter() - frame_wall_t0, 4),
+                    'frame_cpu_s':     round(time.process_time() - frame_cpu_t0, 4),
+                    'since_stage3_start_s': (
+                        round(frame_epoch_end - stage3_start_epoch, 4) if stage3_start_epoch else None
+                    ),
+                })
 
         if streamer is not None:
             streamer.close()
@@ -654,11 +733,25 @@ class GaussianTrainer():
         if phases:
             phases.save(phase_timing_out)
 
-        video_fname = f'{self.cfg.logdir}/anim_{self.cfg.dataset.name}_{self.cfg.dataset.seq}_{iter_s}.mp4'
-        create_video(f'{self.cfg.logdir}/anim/', video_fname, fps=anim_fps)
-        if not keep_images:
-            shutil.rmtree(f'{self.cfg.logdir}/anim/')
-            os.makedirs(f'{self.cfg.logdir}/anim/')
+        if frame_rows is not None:
+            os.makedirs(os.path.dirname(frame_timing_out), exist_ok=True)
+            with open(frame_timing_out, 'w', newline='') as f:
+                fieldnames = ['frame_num', 'dataset_idx', 'read_s', 'compute_s', 'write_s',
+                              'frame_wall_s', 'frame_cpu_s', 'since_stage3_start_s']
+                w = csv.DictWriter(f, fieldnames=fieldnames)
+                w.writeheader()
+                w.writerows(frame_rows)
+            logger.info(f"Per-frame timing ({len(frame_rows)} frames) written to {frame_timing_out}")
+
+        if save_video:
+            video_fname = f'{self.cfg.logdir}/anim_{self.cfg.dataset.name}_{self.cfg.dataset.seq}_{iter_s}.mp4'
+            create_video(f'{self.cfg.logdir}/anim/', video_fname, fps=anim_fps)
+            if not keep_images:
+                shutil.rmtree(f'{self.cfg.logdir}/anim/')
+                os.makedirs(f'{self.cfg.logdir}/anim/')
+        else:
+            logger.info(f"save_video=False: no PNGs/.ply/mp4 written -- "
+                        f"{pushed_frames} frame(s) rendered and streamed only")
     
     @torch.no_grad()
     def render_canonical(self, iter=None, nframes=100, is_train_progress=False, pose_type=None):

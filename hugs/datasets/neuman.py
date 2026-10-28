@@ -270,6 +270,7 @@ class NeumanDataset(torch.utils.data.Dataset):
         smpl_params = np.load(smpl_params_path)
         smpl_params = {f: smpl_params[f] for f in smpl_params.files}
         
+        self._seq = None   # set in the custom_motion_seq_stage branch (streamed motion)
         if split == 'anim':
             if cfg and hasattr(cfg, 'custom_motion_path') and cfg.custom_motion_path:
                 # Load custom SMPL params from disk (--save-intermediate mode,
@@ -277,6 +278,34 @@ class NeumanDataset(torch.utils.data.Dataset):
                 custom_data = np.load(cfg.custom_motion_path)
                 poses, transl, betas = _custom_motion_arrays(custom_data)
                 nframes = poses.shape[0]
+            elif cfg and getattr(cfg, 'custom_motion_seq_stage', ''):
+                # --frame-pipeline: the motion arrives one frame at a time on a bus
+                # stream. Only the header (clip length, mean root position) is needed
+                # now; frames are pulled lazily in __getitem__ as the renderer asks.
+                import io
+                import sys
+                from pathlib import Path as _Path
+                scripts_dir = str(_Path(__file__).resolve().parents[2] / 'scripts')
+                if scripts_dir not in sys.path:
+                    sys.path.insert(0, scripts_dir)
+                import pipeline_bus as _pb
+
+                self._seq = dict(
+                    run_id=cfg.custom_motion_bus_run_id, stage=cfg.custom_motion_seq_stage,
+                    timeout=getattr(cfg, 'bus_pull_timeout', 120.0),
+                    host=cfg.stream_host, port=cfg.stream_port, pull=_pb.seq_pull, received=0,
+                )
+                raw = self._seq['pull'](self._seq['run_id'], self._seq['stage'], timeout=self._seq['timeout'],
+                                        host=self._seq['host'], port=self._seq['port'])
+                if raw is None:
+                    raise RuntimeError("motion stream ended before its header")
+                header = np.load(io.BytesIO(raw), allow_pickle=True)
+                nframes = int(header['n_frames'])
+                orbit_transl_mean = header['transl_mean'].astype(np.float64)
+                # placeholders, filled in by _receive_up_to()
+                poses = np.zeros((nframes, 72), np.float32)
+                transl = np.zeros((nframes, 3), np.float32)
+                betas = np.zeros(10, np.float32)
             elif cfg and getattr(cfg, 'custom_motion_bus_stage', ''):
                 # Default mode: pull the rotated motion npz from the pipeline
                 # bus (scripts/gst_stream_server.py) instead of a file on disk
@@ -328,7 +357,8 @@ class NeumanDataset(torch.utils.data.Dataset):
                 # `deformed_xyz = tr + sc * (rotmat @ deformed_xyz)` -- so the
                 # orbit center has to go through that same transform, or it
                 # circles the wrong point for scaled/rotated scenes.
-                center_pre_alignment = transl.mean(axis=0).astype(np.float64)
+                center_pre_alignment = (orbit_transl_mean if self._seq is not None
+                                        else transl.mean(axis=0).astype(np.float64))
                 orbit_center = manual_trans + manual_scale * (manual_rotmat @ center_pre_alignment)
                 caps = orbiting_caps(scene, nframes, orbit_center, dist=getattr(cfg, 'orbit_dist', 3.0))
             else:
@@ -407,7 +437,9 @@ class NeumanDataset(torch.utils.data.Dataset):
         self.num_frames = len(self.scene.captures)    
 
         self.cached_data = None
-        if self.cached_data is None:
+        if self._seq is not None:
+            self.cached_data = [None] * self.__len__()   # filled lazily by __getitem__
+        else:
             self.load_data_to_cuda()
 
     def __len__(self):
@@ -511,7 +543,33 @@ class NeumanDataset(torch.utils.data.Dataset):
                     datum[k] = v.to("cuda")
             self.cached_data.append(datum)
                 
+    def _receive_up_to(self, idx):
+        """Streamed motion: block until frames 0..idx have arrived, in stream order,
+        writing each into self.smpl_params."""
+        import io
+        sq = self._seq
+        while sq['received'] <= idx:
+            raw = sq['pull'](sq['run_id'], sq['stage'], timeout=sq['timeout'], host=sq['host'], port=sq['port'])
+            if raw is None:
+                raise RuntimeError(f"motion stream ended after {sq['received']} frames, wanted frame {idx}")
+            item = np.load(io.BytesIO(raw))
+            i = int(item['idx'])
+            assert i == sq['received'], f"out-of-order motion frame {i}, expected {sq['received']}"
+            sp = self.smpl_params
+            sp['global_orient'][i] = torch.from_numpy(item['global_orient']).float()
+            sp['body_pose'][i] = torch.from_numpy(item['body_pose']).float()
+            sp['transl'][i] = torch.from_numpy(item['transl']).float()
+            sp['betas'][i] = torch.from_numpy(item['betas']).float()[:sp['betas'].shape[1]]
+            sq['received'] += 1
+
     def __getitem__(self, idx):
+        if self._seq is not None:
+            if self.cached_data[idx] is None:
+                self._receive_up_to(idx)
+                datum = self.get_single_item(idx)
+                self.cached_data[idx] = {k: (v.to("cuda") if isinstance(v, torch.Tensor) else v)
+                                         for k, v in datum.items()}
+            return self.cached_data[idx]
         if self.cached_data is None:
             return self.get_single_item(idx, is_src=True)
         else:

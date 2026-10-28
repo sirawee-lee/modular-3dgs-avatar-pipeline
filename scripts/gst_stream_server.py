@@ -70,6 +70,7 @@ import argparse
 import collections
 import json
 import os
+import queue
 import socket
 import struct
 import threading
@@ -184,6 +185,50 @@ class PipelineBus:
         return self._get_or_create((run_id, stage)).pull(timeout)
 
 
+class SeqBus:
+    """(run_id, stage) -> FIFO of items, for per-frame streaming between stages
+    (--frame-pipeline). Unlike _BusChannel (one payload, cached, re-pullable),
+    each item is delivered exactly once to a single consumer, in push order.
+    An empty payload is the end-of-stream marker; it is re-queued on delivery so
+    a late/duplicate pull still sees EOS instead of blocking until timeout.
+    Plain queue.Queue rather than a GStreamer pipeline per frame: a clip is
+    hundreds of tiny items and _BusChannel's 200-channel LRU would evict
+    unread ones."""
+
+    def __init__(self, max_queues: int = 200):
+        self.max_queues = max_queues
+        self._queues = collections.OrderedDict()
+        self._lock = threading.Lock()
+
+    def _get(self, key):
+        with self._lock:
+            q = self._queues.get(key)
+            if q is None:
+                q = queue.Queue()
+                self._queues[key] = q
+                while len(self._queues) > self.max_queues:
+                    self._queues.popitem(last=False)
+            else:
+                self._queues.move_to_end(key)
+            return q
+
+    def push(self, run_id: str, stage: str, payload: bytes) -> None:
+        self._get((run_id, stage)).put(payload)
+
+    def pull(self, run_id: str, stage: str, timeout: float) -> bytes:
+        q = self._get((run_id, stage))
+        try:
+            item = q.get(timeout=timeout)
+        except queue.Empty:
+            raise TimeoutError
+        if item == b"":
+            q.put(item)
+        return item
+
+
+_seq_bus = SeqBus()
+
+
 def _handle_bus_connection(conn: socket.socket, header: dict, bus: PipelineBus) -> None:
     op = header.get("bus_op")
     run_id = header.get("run_id")
@@ -191,6 +236,26 @@ def _handle_bus_connection(conn: socket.socket, header: dict, bus: PipelineBus) 
 
     if op == "ping":
         conn.sendall(b"\x01")
+        return
+
+    if op == "seq_push":
+        payload = _recv_framed_payload(conn)
+        if payload is None:
+            print("[gst_stream_server] bus seq_push: client disconnected mid-payload")
+            return
+        _seq_bus.push(run_id, stage, payload)
+        conn.sendall(b"\x01")
+        return
+
+    if op == "seq_pull":
+        timeout = float(header.get("timeout", 60.0))
+        try:
+            _send_framed(conn, _seq_bus.pull(run_id, stage, timeout))
+        except TimeoutError:
+            conn.sendall(struct.pack(">I", BUS_ERROR_MARKER))
+            _send_framed(conn, json.dumps(
+                {"error": f"timeout waiting for run={run_id} stage={stage}"}).encode("utf-8"))
+            print(f"[gst_stream_server] bus seq_pull: run={run_id} stage={stage} timeout")
         return
 
     if op == "push":
