@@ -81,6 +81,7 @@ BUS_STAGE_SMPL_EXTRACT = "smpl_extract"      # stage 4 internal hop: SMPL fit ->
 BUS_STAGE_ROTATED_MOTION = "rotated_motion"  # stage 4 (coordinate converter) -> stage 5 (3DGS generator)
 BUS_STAGE_MDM_JOINTS_SEQ = "mdm_joints_seq"  # --frame-pipeline: stage 3 -> stage 4, one item per frame
 BUS_STAGE_SMPL_SEQ = "smpl_motion_seq"       # --frame-pipeline: stage 4 -> stage 5, one item per frame
+DIP_CKPT = "save/DiP_no-target_10steps_context20_predict40/model000600343.pt"
 BUS_STAGE_PROMPT = "prompt"                  # --overlap only: stage 2 (LLM) -> stage 3 (MDM, already running)
 
 
@@ -509,6 +510,7 @@ def build_mdm_cmd(
     mdm_py: Path,
     seed: int,
     steps: int,
+    model: str = "mdm",
 ) -> List[str]:
     """
     Build MDM sampling command.
@@ -518,6 +520,22 @@ def build_mdm_cmd(
     
     The output includes hugs_smpl_original.npz which is ready for HUGS rendering.
     """
+    if model == "dip":
+        # DiP: autoregressive, 40-frame chunks, 10 diffusion steps each. Its first 20 frames are a fixed
+        # standing prefix (assets/dip_standing_prefix.npy) since the HumanML3D motions aren't on disk.
+        return [
+            str(mdm_py),
+            "-m", "sample.generate",
+            "--model_path", str(mdm_repo / DIP_CKPT),
+            "--autoregressive",
+            "--prefix_motion", str(mdm_repo / "assets/dip_standing_prefix.npy"),
+            "--text_prompt", prompt,
+            "--motion_length", "6",
+            "--num_samples", "1",
+            "--num_repetitions", "1",
+            "--guidance_param", "2.5",
+            "--seed", str(seed),
+        ]
     cmd = [
         str(mdm_py),
         "-m", "sample.generate",
@@ -787,6 +805,15 @@ Examples:
              "|| converter.",
     )
     parser.add_argument(
+        "--mdm-model",
+        choices=["mdm", "dip"],
+        default="mdm",
+        help="Motion generator. 'mdm' (default): denoises the whole clip at once, so nothing is available "
+             "until it finishes. 'dip' (needs --frame-pipeline): autoregressive Diffusion Planner -- 40-frame "
+             "chunks of 10 diffusion steps each; every chunk is streamed to the converter as soon as it is "
+             "sampled, so the first frames arrive after ~1/3 of the generation time.",
+    )
+    parser.add_argument(
         "--smpl-warm-iters",
         type=int,
         default=16,
@@ -904,6 +931,8 @@ Examples:
     if args.frame_pipeline and args.save_intermediate:
         parser.error("--frame-pipeline streams frames over the bus and cannot archive stage 4's npz "
                      "files (--save-intermediate)")
+    if args.mdm_model == "dip" and not args.frame_pipeline:
+        parser.error("--mdm-model dip needs --frame-pipeline (its output is only wired up for streaming)")
     frame_mode = bool(args.frame_pipeline) and overlap
     pre = {}
     if overlap:
@@ -934,7 +963,8 @@ Examples:
 
         # The prompt isn't known yet: MDM starts with a placeholder and pulls the real one from the bus.
         mdm_cmd_pre = build_mdm_cmd(prompt="a person", out_dir=mdm_out_dir, mdm_repo=args.mdm_repo,
-                                    mdm_py=args.mdm_py, seed=args.seed, steps=args.steps)
+                                    mdm_py=args.mdm_py, seed=args.seed, steps=args.steps,
+                                    model=args.mdm_model)
         prompt_env = {"PIPELINE_PROMPT_BUS": json.dumps({
             "run_id": run_id, "stage": BUS_STAGE_PROMPT, "host": args.stream_host, "port": args.stream_port,
             "scripts_dir": str(args.hugs_repo / "scripts"), "timeout": 600.0})}
@@ -1152,6 +1182,7 @@ Examples:
         mdm_py=args.mdm_py,
         seed=args.seed,
         steps=args.steps,
+        model=args.mdm_model,
     )
 
     mdm_log = mdm_out_dir / "mdm.log"
