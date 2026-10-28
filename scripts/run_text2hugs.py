@@ -511,6 +511,7 @@ def build_mdm_cmd(
     seed: int,
     steps: int,
     model: str = "mdm",
+    skip_viz: bool = False,
 ) -> List[str]:
     """
     Build MDM sampling command.
@@ -520,6 +521,13 @@ def build_mdm_cmd(
     
     The output includes hugs_smpl_original.npz which is ready for HUGS rendering.
     """
+    cmd = _build_mdm_cmd(prompt, out_dir, mdm_repo, mdm_py, seed, model)
+    if skip_viz:
+        cmd.append("--skip_visualization")   # stick-figure preview mp4s: slow, and nothing reads them
+    return cmd
+
+
+def _build_mdm_cmd(prompt, out_dir, mdm_repo, mdm_py, seed, model) -> List[str]:
     if model == "dip":
         # DiP: autoregressive, 40-frame chunks, 10 diffusion steps each. Its first 20 frames are a fixed
         # standing prefix (assets/dip_standing_prefix.npy) since the HumanML3D motions aren't on disk.
@@ -814,6 +822,14 @@ Examples:
              "sampled, so the first frames arrive after ~1/3 of the generation time.",
     )
     parser.add_argument(
+        "--smpl-method",
+        choices=["smplify", "ik"],
+        default="smplify",
+        help="--frame-pipeline joints->SMPL method. 'smplify' (default): windowed SMPLify-3D optimization "
+             "(~15 mm joint error, ~0.5 s/frame). 'ik': analytic inverse kinematics, no optimization, strictly "
+             "per-frame, ~1 ms/frame (~17-22 mm joint error); SMPL shape fit once from the first 40 frames.",
+    )
+    parser.add_argument(
         "--smpl-warm-iters",
         type=int,
         default=16,
@@ -964,7 +980,7 @@ Examples:
         # The prompt isn't known yet: MDM starts with a placeholder and pulls the real one from the bus.
         mdm_cmd_pre = build_mdm_cmd(prompt="a person", out_dir=mdm_out_dir, mdm_repo=args.mdm_repo,
                                     mdm_py=args.mdm_py, seed=args.seed, steps=args.steps,
-                                    model=args.mdm_model)
+                                    model=args.mdm_model, skip_viz=frame_mode)
         prompt_env = {"PIPELINE_PROMPT_BUS": json.dumps({
             "run_id": run_id, "stage": BUS_STAGE_PROMPT, "host": args.stream_host, "port": args.stream_port,
             "scripts_dir": str(args.hugs_repo / "scripts"), "timeout": 600.0})}
@@ -989,7 +1005,7 @@ Examples:
                 "--bus-host", args.stream_host, "--bus-port", str(args.stream_port),
                 "--pipeline-bus-path", str(args.hugs_repo / "scripts"),
                 "--num_iters", str(args.smpl_iters), "--warm_iters", str(args.smpl_warm_iters),
-                "--window", str(args.smpl_window),
+                "--window", str(args.smpl_window), "--method", args.smpl_method,
                 "--rx", "90", "--rz", "180",
                 "--tx", str(args.tx), "--ty", str(args.ty), "--tz", str(args.tz),
                 "--phase-timing-out", str(conv_phases_path.resolve()),
@@ -1183,6 +1199,7 @@ Examples:
         seed=args.seed,
         steps=args.steps,
         model=args.mdm_model,
+        skip_viz=frame_mode,
     )
 
     mdm_log = mdm_out_dir / "mdm.log"
