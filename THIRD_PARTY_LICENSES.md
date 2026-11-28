@@ -18,9 +18,11 @@ projects. You must comply with each project's license when using this code.
 ## MDM — Human Motion Diffusion Model
 
 - **Source:** https://github.com/GuyTevet/motion-diffusion-model
+  (this pipeline uses the fork https://github.com/nahathaiw/motion-diffusion-model,
+  which also contains DiP)
 - **License:** MIT
 - **Terms:** Free for research and commercial use with attribution.
-- **Note:** MDM is NOT included in this repo. Clone it separately and point
+- **Note:** MDM is NOT included in this repo. Clone the fork separately and point
   `--mdm_repo` at it.
 
 ---
@@ -54,7 +56,7 @@ projects. You must comply with each project's license when using this code.
 
 ## HiggsAudio v2 (TTS)
 
-- **Source:** https://github.com/bosonai/higgs-audio (submodule at `higgs-audio/`)
+- **Source:** https://github.com/boson-ai/higgs-audio (optional; cloned separately)
 - **License:** Apache License 2.0
 - **Terms:** Free for research and commercial use with attribution.
 - **Model weights:** Downloaded automatically from HuggingFace (`bosonai/higgs-audio-v2-*`)
@@ -73,7 +75,7 @@ projects. You must comply with each project's license when using this code.
 ## diff-gaussian-rasterization
 
 - **Source:** https://github.com/graphdeco-inria/diff-gaussian-rasterization
-  (submodule at `submodules/diff-gaussian-rasterization/`)
+  (cloned into `submodules/diff-gaussian-rasterization/` by `scripts/conda_setup.sh`)
 - **License:** Inria / MPI-IS Research License
 - **Terms:** Non-commercial research use only.
 
@@ -81,6 +83,31 @@ projects. You must comply with each project's license when using this code.
 
 ## simple-knn
 
-- **Source:** https://github.com/camaro1200/simple-knn
-  (submodule at `submodules/simple-knn/`)
+- **Source:** https://gitlab.inria.fr/bkerbl/simple-knn
+  (cloned into `submodules/simple-knn/` by `scripts/conda_setup.sh`)
+- **License:** Inria / MPI-IS Gaussian-Splatting License
+- **Terms:** Non-commercial research use only.
+
+---
+
+## Ollama / Llama 3.2
+
+- **Source:** https://ollama.com (runtime, MIT) and Meta's `llama3.2` weights
+- **License:** Llama 3.2 Community License
+- **Terms:** Weights are pulled by `ollama pull llama3.2`; use is subject to Meta's license.
+
+---
+
+## GStreamer
+
+- **Source:** https://gstreamer.freedesktop.org (installed from conda-forge)
+- **License:** LGPL-2.1
+- **Note:** Not redistributed here; used only by `scripts/gst_stream_server.py`.
+
+---
+
+## MediaMTX
+
+- **Source:** https://github.com/bluenviron/mediamtx
 - **License:** MIT
+- **Note:** The binary is downloaded separately; only `tools/mediamtx/mediamtx.yml` is in this repo.

@@ -1,601 +1,382 @@
+<div align="center">
+
 # Modular Neural Pipelines for Text-to-3DGS Avatar Generation
 
-> **Modular Neural Pipelines for Text-to-3DGS Avatar Generation: System Implementation and Preliminary Optimization**
->
-> Napat Leesaksakul · Nahathai Wonganawat · Sirawee Wutinarongtrakul · Buachompoo Kaewchuay · Cheng-Hsin Hsu
->
-> *National Tsing Hua University, Hsin-Chu, Taiwan*
->
-> [ImmerCom '26](https://immersivecommconference.org/), October 30, 2026 · Austin, Texas, USA
+**System Implementation and Preliminary Optimization**
 
-Generate a photorealistic animated 3D human avatar from a **text prompt or spoken voice** — no motion-capture hardware, no manual animation, no 3D graphics expertise required.
+Napat Leesaksakul · Nahathai Wonganawat · Sirawee Wutinarongtrakul · Buachompoo Kaewchuay · Cheng-Hsin Hsu
+
+*National Tsing Hua University, Hsinchu, Taiwan*
+
+[ImmerCom '26](https://immersivecommconference.org/) · October 30, 2026 · Austin, Texas, USA
+
+</div>
+
+---
+
+Say or type what a person should do, and get back a photorealistic **3D Gaussian Splatting avatar** performing that motion. No motion capture, no manual animation and no 3D expertise are needed. You can watch the result live in a browser while it renders.
 
 ```
-Audio / Text → Whisper STT → LLM Normalization → MDM → Coord. Rotation → HUGS → 2D Video
+ "uh, someone doing a happy dance"
+        │
+        ▼
+ ① Speech-to-Text ─► ② LLM Normalization ─► ③ Motion Generation ─► ④ Coordinate Conversion ─► ⑤ 3DGS Rendering ─► video / live stream
+    (Whisper)          (Ollama llama3.2)       (MDM or DiP)           (SMPL fit, Y-up → Z-up)     (HUGS)
 ```
 
-Built on [HUGS: Human Gaussian Splats](https://arxiv.org/abs/2311.17910) (CVPR 2024) and [MDM: Human Motion Diffusion Model](https://arxiv.org/abs/2209.14916).
+Built on [HUGS: Human Gaussian Splats](https://github.com/apple/ml-hugs) (CVPR 2024) and [MDM: Human Motion Diffusion Model](https://github.com/GuyTevet/motion-diffusion-model).
 
----
+## Contents
 
-## Abstract
+- [Highlights](#highlights)
+- [How it works](#how-it-works)
+- [Installation](#installation)
+- [Quick start](#quick-start)
+- [Usage](#usage)
+- [Command-line reference](#command-line-reference)
+- [Outputs](#outputs)
+- [Results from the paper](#results-from-the-paper)
+- [Repository layout](#repository-layout)
+- [Troubleshooting](#troubleshooting)
+- [Citation](#citation)
+- [License](#license)
 
-This paper presents an end-to-end modular neural pipeline that orchestrates speech recognition, Large Language Model (LLM)-based prompt normalization, diffusion-based motion generation, and 3D Gaussian Splatting (3DGS) avatar rendering into a single, yet modularized workflow. To bridge the heterogeneous coordinate systems between the motion generator and the avatar renderer, we design a rotation connector to ensure proper upright and camera-facing alignments. Furthermore, to mitigate the computational and storage bottlenecks inherent to streaming heavy per-frame 3D Gaussians over resource-constrained networks, we implement and evaluate a preliminary optimization approach using keyframe subsampling.
+## Highlights
 
----
+- **Speech or text in, animated 3DGS avatar out**, run end to end by a single script.
+- **LLM prompt normalization.** Casual speech such as *"can you do a dancing?"* is rewritten into a prompt that MDM understands, such as *"a person dancing"*.
+- **Rotation connector.** MDM's Y-up motion is aligned with HUGS's Z-up world, so the avatar stands upright and faces the camera.
+- **Live browser preview** over WebRTC while HUGS renders.
+- **Low-latency mode.** Stages can overlap and stream motion frame by frame, using autoregressive DiP and analytic IK.
+- **Built-in profiling** of time, CPU, memory, disk and GPU for every stage.
+- **Keyframe subsampling**, which gives up to 4× less storage and streaming bandwidth.
 
-## Pipeline Overview
+## How it works
 
-The system consists of **six sequential modules** (Figure 4 in the paper):
+| # | Stage | Model / tool | Output |
+|---|-------|--------------|--------|
+| 1 | Speech-to-Text *(optional)* | OpenAI Whisper | raw transcript |
+| 2 | LLM normalization | Ollama + `llama3.2` | `"a person <action>"` |
+| 3 | Motion generation | MDM (default) or DiP | 22-joint skeleton motion |
+| 4 | Coordinate conversion | SMPLify-3D or analytic IK, then rotation RX=+90°, RZ=+180° | SMPL parameters in HUGS space |
+| 5 | 3DGS rendering | HUGS | frames, `result.mp4`, live stream |
 
-```
-┌────────────────────────────────────────────────────────────────────┐
-│  Audio ──► Speech-to-Text ──► Text                                 │
-│            (OpenAI Whisper)                                        │
-│                                                                    │
-│  Text ───► Input Generator                                         │
-│            (LLM Normalization: Ollama/llama3.2)                    │
-│                   │                                                │
-│                   ▼                                                │
-│            Motion Generator                                        │
-│            (MDM — Human Motion Diffusion Model)                    │
-│                   │ SMPL                                           │
-│                   ▼                                                │
-│            Coordinates Converter                                   │
-│            (RX=+90°, RZ=+180°  MDM Y-up → HUGS Z-up)               │
-│                   │ SMPL                                           │
-│                   ▼                                                │
-│  Avatar ──► 3DGS Generator                                         │
-│  Templates  (HUGS — Human Gaussian Splats)                         │
-│                   │ 3DGS                                           │
-│                   ▼                                                │
-│            3DGS Renderer ──────────────────────────► 2D Video      │
-│            (Three.js / Web-based)                                  │
-└────────────────────────────────────────────────────────────────────┘
-```
+The stages run in three conda environments (`hugs`, `mdm`, `gstreamer`). They pass data to each other through a small local broker, `scripts/gst_stream_server.py`, so intermediate results don't have to be written to disk. The same broker drives the live browser stream through [MediaMTX](https://github.com/bluenviron/mediamtx). See [docs/LIVE_STREAMING.md](docs/LIVE_STREAMING.md) for the design.
 
----
+## Installation
 
-## System Requirements
+**Tested on:** Ubuntu 20.04/22.04, an NVIDIA RTX 3080 Ti (≥10 GB VRAM recommended), CUDA 11.8 toolkit, and ≥32 GB RAM. Allow ≥50 GB of disk if you export per-frame PLY files.
 
-| Component | Specification |
-|-----------|---------------|
-| GPU | NVIDIA RTX 3080 Ti (tested) — ≥10 GB VRAM recommended |
-| CUDA | 12.2 driver / 11.8 toolkit |
-| OS | Ubuntu 20.04 / 22.04 |
-| Conda | Two isolated environments: `hugs` and `mdm` |
-| RAM | ≥32 GB recommended |
-| Storage | ≥50 GB — per-frame PLY ≈101.7 MB; 1 baseline sequence ≈12.2 GB |
-
----
-
-## Pre-Flight Checklist
-
-Before running the pipeline, verify you have everything. Each item is marked **[REQUIRED]** or **[OPTIONAL]**:
-
-| Item | Required for | Status check |
-|------|-------------|--------------|
-| `hugs` conda env | All stages | `conda env list \| grep hugs` |
-| `mdm` conda env | Motion generation | `conda env list \| grep mdm` |
-| MDM repo at `~/motion-diffusion-model` | Motion generation | `ls ~/motion-diffusion-model` |
-| MDM checkpoint `model000750000.pt` | Motion generation | `ls ~/motion-diffusion-model/save/humanml_enc_512_50steps/` |
-| `data/smpl/SMPL_NEUTRAL.pkl` | HUGS rendering | `ls data/smpl/` |
-| `data/neuman/dataset/bike/` | HUGS rendering | `ls data/neuman/dataset/` |
-| `output/pretrained_models/bike/` | HUGS rendering | `ls output/pretrained_models/` |
-| `pip install ollama` (in `hugs` env) | LLM normalization | `conda run -n hugs pip show ollama` |
-| `pip install openai-whisper` | **[OPTIONAL]** Speech input | `conda run -n hugs pip show openai-whisper` |
-| HiggsAudio v2 | **[OPTIONAL]** TTS readback | `conda run -n hugs pip show higgs-audio` |
-
----
-
-## Setup (Step-by-Step)
-
-### Step 1 — Clone both repositories
-
-Clone this repo and the MDM repo **into the same parent directory**, then symlink MDM to the home directory where the pipeline expects it:
+### 1. Clone the two repositories
 
 ```bash
-git clone <this-repo> modular-3dgs-avatar-pipeline
-git clone https://github.com/GuyTevet/motion-diffusion-model
-ln -s $(pwd)/motion-diffusion-model ~/motion-diffusion-model
+git clone https://github.com/sirawee-lee/modular-3dgs-avatar-pipeline.git
+git clone https://github.com/nahathaiw/motion-diffusion-model.git
+ln -s "$(pwd)/motion-diffusion-model" ~/motion-diffusion-model   # default --mdm_repo location
 ```
 
-> **Why the symlink?** The pipeline script defaults to `~/motion-diffusion-model`. You can skip the symlink and always pass `--mdm_repo /path/to/motion-diffusion-model` instead.
+> Use the **`nahathaiw/motion-diffusion-model` fork**, not upstream MDM. The fork adds the streaming and pipeline-bus scripts this repo calls (`sample/extract_smpl_params.py`, `sample/stream_smpl_converter.py`).
 
-### Step 2 — Create the HUGS conda environment
+### 2. `hugs` environment (rendering and orchestration)
 
 ```bash
 cd modular-3dgs-avatar-pipeline
 source scripts/conda_setup.sh
 ```
 
-This script:
-- Creates the `hugs` conda env (Python 3.8, PyTorch 1.13.1, pytorch3d)
-- Clones and installs the CUDA Gaussian Splatting kernels (`diff-gaussian-rasterization`, `simple-knn`) into `submodules/`
-- Installs all Python dependencies from `requirements.txt`
-- Installs the `ollama` Python client (needed for LLM prompt normalization)
+This creates the `hugs` env (Python 3.8, PyTorch 1.13.1, pytorch3d). It also builds the CUDA Gaussian-splatting kernels into `submodules/`, installs `requirements.txt`, and installs the `ollama` client.
 
-### Step 3 — Create the MDM conda environment
+### 3. `mdm` environment (motion generation)
 
 ```bash
-cd ~/motion-diffusion-model
-conda env create -f environment.yml
-conda activate mdm
+cd ../motion-diffusion-model
+conda env create -f environment.yml && conda activate mdm
 pip install -e .
 bash prepare/download_smpl_files.sh
 bash prepare/download_glove.sh
 ```
 
-Download the MDM checkpoint (750k iterations, the one used in this paper) from [Google Drive](https://drive.google.com/file/d/1cfadR1eZ116TIdXK7qDX1RugAerEiJXr/view) and place it at:
+Download the 50-step HumanML3D checkpoint from [Google Drive](https://drive.google.com/file/d/1cfadR1eZ116TIdXK7qDX1RugAerEiJXr/view) and place it at `save/humanml_enc_512_50steps/model000750000.pt`.
+*Optional:* `--mdm-model dip` additionally needs the DiP checkpoint at `save/DiP_no-target_10steps_context20_predict40/model000600343.pt`.
 
-```
-~/motion-diffusion-model/save/humanml_enc_512_50steps/model000750000.pt
-```
-
-### Step 4 — Install the Ollama LLM (for prompt normalization)
-
-The LLM normalization stage — which maps raw speech like *"uh, like someone kind of doing a happy dance"* to `"a person doing a happy dance"` — requires Ollama running locally.
+### 4. `gstreamer` environment and MediaMTX (pipeline broker and live stream)
 
 ```bash
-# 1. Install the Ollama service
-curl -fsSL https://ollama.com/install.sh | sh
+conda create -n gstreamer -c conda-forge python=3.10 pygobject \
+    gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-rtsp-server
+```
 
-# 2. Pull the llama3.2 model (≈2 GB)
+Download a [MediaMTX release](https://github.com/bluenviron/mediamtx/releases) (tested with v1.21.0) and put the `mediamtx` binary in `tools/mediamtx/`. The config file is already in the repo.
+
+### 5. Ollama (LLM normalization)
+
+```bash
+curl -fsSL https://ollama.com/install.sh | sh
 ollama pull llama3.2
 ```
 
-> The `ollama` Python client is installed automatically by `conda_setup.sh` (Step 2). Only the service and model download are needed here.
+### 6. SMPL body model
 
-### Step 5 — Download the SMPL body model
-
-> **SMPL requires free registration.** Go to [https://smpl.is.tue.mpg.de](https://smpl.is.tue.mpg.de), register, and download **SMPL for Python** (`SMPL_python_v.1.1.0.zip`).
-
-Extract and copy the model files into the repo:
+Register at [smpl.is.tue.mpg.de](https://smpl.is.tue.mpg.de) and download **SMPL for Python**. Then:
 
 ```bash
-# After extracting the SMPL zip:
 mkdir -p data/smpl
-cp /path/to/smpl/models/basicmodel_neutral_lbs_10_207_0_v1.1.0.pkl data/smpl/SMPL_NEUTRAL.pkl
-cp /path/to/smpl/models/basicmodel_m_lbs_10_207_0_v1.1.0.pkl      data/smpl/SMPL_MALE.pkl
-cp /path/to/smpl/models/basicmodel_f_lbs_10_207_0_v1.1.0.pkl      data/smpl/SMPL_FEMALE.pkl
+cp <smpl>/models/basicmodel_neutral_lbs_10_207_0_v1.1.0.pkl data/smpl/SMPL_NEUTRAL.pkl
+cp <smpl>/models/basicmodel_m_lbs_10_207_0_v1.1.0.pkl       data/smpl/SMPL_MALE.pkl
+cp <smpl>/models/basicmodel_f_lbs_10_207_0_v1.1.0.pkl       data/smpl/SMPL_FEMALE.pkl
 ```
 
-Expected result:
-
-```
-data/smpl/
-├── SMPL_NEUTRAL.pkl
-├── SMPL_MALE.pkl
-└── SMPL_FEMALE.pkl
-```
-
-### Step 6 — Download NeuMan dataset and HUGS pretrained models
+### 7. NeuMan scenes and pretrained HUGS models
 
 ```bash
-cd modular-3dgs-avatar-pipeline
 source scripts/prepare_data_models.sh
 ```
 
-This downloads from Apple ML Research servers:
-- NeuMan dataset (6 scenes) → `data/neuman/dataset/`
-- Pretrained HUGS checkpoints (6 scenes) → `output/pretrained_models/`
+This downloads 6 scenes (`bike citron jogging lab parkinglot seattle`) into `data/neuman/dataset/` and their HUGS checkpoints into `output/pretrained_models/`.
 
-Expected result after download:
-
-```
-data/neuman/dataset/
-├── bike/   citron/   jogging/   lab/   parkinglot/   seattle/
-
-output/pretrained_models/
-├── bike/   citron/   jogging/   lab/   parkinglot/   seattle/
-    └── human_final.pth  +  scene_final.pth  (each scene)
-```
-
-### Step 7 — (Optional) Install speech I/O dependencies
-
-Needed only if you want to use `--speech-input`, `--browser-input`, `--audio-file`, or `--speech-output`:
+### 8. *(Optional)* Speech input and output
 
 ```bash
 conda activate hugs
-
-# STT — Whisper speech recognition
-pip install openai-whisper sounddevice scipy
-
-# TTS — HiggsAudio v2 text-to-speech
-git clone https://github.com/boson-ai/higgs-audio
-cd higgs-audio && pip install -e .
+pip install openai-whisper sounddevice scipy                      # speech-to-text
+git clone https://github.com/boson-ai/higgs-audio && pip install -e higgs-audio   # text-to-speech readback
 ```
 
-### Step 8 — Verify the setup
+## Quick start
 
 ```bash
-conda activate hugs
 cd modular-3dgs-avatar-pipeline
-
-python -c "
-from hugs.cfg.constants import SMPL_PATH, NEUMAN_PATH
-import os
-print('SMPL:  ', 'OK' if os.path.exists(SMPL_PATH) else 'MISSING — recheck Step 5')
-print('NeuMan:', 'OK' if os.path.exists(NEUMAN_PATH) else 'MISSING — recheck Step 6')
-import sys; sys.path.insert(0, 'scripts')
-from speech_io import normalize_prompt
-print('Ollama:', 'OK')
-"
-```
-
-All three lines should print `OK` before running the full pipeline.
-
----
-
-## Quick Start
-
-```bash
 conda activate hugs
-cd modular-3dgs-avatar-pipeline
 
-python scripts/run_text2hugs.py \
-  --prompt "a person jumps" \
-  --scene bike \
-  --out_root ./output_text2hugs \
-  --center
-```
+# 1. Start the broker and the stream server. Required for every run; safe to re-run.
+./scripts/start_streaming.sh
 
-The final video will be saved to `./output_text2hugs/<timestamp>_a_person_jumps/final/result.mp4`.
+# 2. Optional: open http://127.0.0.1:9080/hugs_stream to watch live
 
----
-
-## All Usage Examples
-
-### Text prompt → avatar video
-
-```bash
-python scripts/run_text2hugs.py \
-  --prompt "a person does a latin dance" \
-  --scene bike \
-  --out_root ./output_text2hugs \
-  --center
-```
-
-### Speech input — local microphone
-
-```bash
-python scripts/run_text2hugs.py \
-  --speech-input \
-  --out_root ./output_text2hugs \
-  --center
-```
-
-### Speech input — browser (for remote/AnyDesk/VNC sessions)
-
-```bash
-python scripts/run_text2hugs.py \
-  --browser-input \
-  --out_root ./output_text2hugs \
-  --center
-# Opens a recording page at http://localhost:9876
-```
-
-### Speech input — pre-recorded audio file
-
-```bash
-python scripts/run_text2hugs.py \
-  --audio-file recording.wav \
-  --out_root ./output_text2hugs \
-  --center
-```
-
-### With TTS readback (HiggsAudio v2)
-
-```bash
-python scripts/run_text2hugs.py \
-  --speech-input \
-  --speech-output \
-  --out_root ./output_text2hugs \
-  --center
-```
-
-### Keyframe subsampling — 4× storage reduction (paper Table 5)
-
-```bash
+# 3. Generate an avatar
 python scripts/run_text2hugs.py \
   --prompt "a person jumps" \
   --out_root ./output_text2hugs \
-  --subsample-k 4
+  --scene bike --center --stream-live
 ```
 
-### Dry run — print all commands without executing
+The video is written to `output_text2hugs/<timestamp>_a_person_jumps/final/result.mp4`.
+
+## Usage
+
+**From speech:**
 
 ```bash
-python scripts/run_text2hugs.py \
-  --prompt "a person jumps" \
-  --out_root ./test \
-  --dry_run
+python scripts/run_text2hugs.py --audio-file audio_inputs/8wave.mp3 --out_root ./output_text2hugs --center  # recorded clip
+python scripts/run_text2hugs.py --speech-input  --out_root ./output_text2hugs --center   # local microphone
+python scripts/run_text2hugs.py --browser-input --out_root ./output_text2hugs --center   # record in a browser at :9876 (for SSH/VNC sessions)
 ```
 
-### Live preview in a browser while it renders
+Sample clips are in `audio_inputs/`. Add `--speech-output` to have the result read aloud with HiggsAudio v2.
+
+**Low-latency mode.** Stages start together and stream motion frame by frame:
 
 ```bash
-./scripts/start_streaming.sh   # once, starts the background servers
-# open http://127.0.0.1:9080/hugs_stream and leave the tab open
-
-python scripts/run_text2hugs.py \
-  --prompt "a person jumps" \
-  --out_root ./output_text2hugs \
-  --stream-live
+python scripts/run_text2hugs.py --audio-file audio_inputs/5walk.mp3 --out_root ./output_text2hugs \
+  --center --stream-live --stream-only \
+  --overlap --frame-pipeline --mdm-model dip --smpl-method ik
 ```
 
-See [LIVE_STREAMING.md](LIVE_STREAMING.md) for how it works, the on-screen
-status text, and troubleshooting.
+**Keyframe subsampling (paper Table 5):**
 
----
-
-## Arguments Reference
-
-### Core
-
-| Argument | Default | Description |
-|----------|---------|-------------|
-| `--prompt` | — | Text description of the motion |
-| `--out_root` | *(required)* | Root output directory |
-| `--scene` | `bike` | Background scene (see table below) |
-| `--center` | `False` | Zero-center root translation |
-| `--tz` | `1.0` | Depth offset — distance in front of camera |
-| `--tx` | `0.0` | Horizontal offset |
-| `--ty` | `0.0` | Vertical offset |
-| `--seed` | `10` | MDM random seed |
-| `--steps` | `50` | MDM diffusion steps (paper uses 50) |
-| `--subsample-k` | `1` | Export every k-th frame: `1`=all, `2`=half, `4`=quarter |
-| `--save_ply` | `False` | Save per-frame `.ply` Gaussian Splat files |
-| `--bg_color` | `white` | Background for human-only mode (`white`/`black`) |
-| `--dry_run` | `False` | Print commands without executing |
-
-### Paths
-
-| Argument | Default | Description |
-|----------|---------|-------------|
-| `--mdm_repo` | `~/motion-diffusion-model` | Path to MDM repository |
-| `--mdm_py` | `~/anaconda3/envs/mdm/bin/python` | MDM environment Python executable |
-| `--hugs_repo` | *(this repo)* | Path to this repository |
-| `--hugs_py` | *(current Python)* | HUGS environment Python executable |
-
-### Live Streaming
-
-| Argument | Default | Description |
-|----------|---------|-------------|
-| `--stream-live` | `False` | Push each rendered frame to a live browser preview as it renders (see [LIVE_STREAMING.md](LIVE_STREAMING.md)) |
-| `--stream-host` | `127.0.0.1` | Host where `scripts/gst_stream_server.py` is listening |
-| `--stream-port` | `9977` | Port where `scripts/gst_stream_server.py` is listening |
-| `--stream-segment-duration` | `1.0` | Seconds per HLS segment (only used with `--mode hls`) |
-
-### Speech I/O
-
-| Argument | Default | Description |
-|----------|---------|-------------|
-| `--speech-input` | `False` | Record from local mic (Whisper STT) |
-| `--browser-input` | `False` | Record from browser page (remote sessions) |
-| `--audio-file` | — | Pre-recorded audio file to transcribe |
-| `--speech-output` | `False` | Read status aloud (HiggsAudio v2 TTS) |
-| `--tts-save-wav` | — | Save TTS audio to this WAV file |
-| `--whisper-model` | `base` | Whisper model size: `tiny/base/small/medium/large` |
-| `--refine-prompt` | `False` | Extra LLM cleanup pass on top of auto-normalization |
-| `--ollama-model` | `llama3.2` | Ollama model for prompt normalization |
-| `--record-duration` | `8.0` | Microphone recording duration in seconds |
-
----
-
-## Available Scenes
-
-| Scene | Description |
-|-------|-------------|
-| `bike` | Outdoor — person near a bicycle (paper default) |
-| `citron` | Indoor scene |
-| `jogging` | Outdoor jogging path |
-| `lab` | Lab environment |
-| `parkinglot` | Outdoor parking lot |
-| `seattle` | Outdoor urban scene |
-
-Pretrained checkpoints live in `output/pretrained_models/<scene>/human_final.pth`.
-
----
-
-## Pipeline Stages
-
-```
-Speech / Text Prompt
-       │
-       ▼  [Whisper STT — optional, requires openai-whisper]
-  Raw Transcript / Text
-       │
-       ▼  [LLM Normalization — requires ollama + llama3.2]
-  "a person [motion]"
-       │
-       ▼  Stage 1: MDM Motion Generation  (~13.6 s)
-  results.npy
-       │
-       ▼  Stage 2: SMPL Extraction  (MDM extract_smpl_params.py)  (~49.6 s)
-  hugs_smpl_original.npz
-       │
-       ▼  Stage 3: Coordinate Rotation  (RX=+90°, RZ=+180°)  (~0.15 s)
-  hugs_smpl_upright.npz
-       │
-       ▼  Stage 4: HUGS Rendering  (3D Gaussian Splatting)  (~369.6 s)
-  anim_*.mp4  +  anim_ply/*.ply  (if --save_ply)
-       │
-       ▼  Stage 5: Copy to output  (~11.2 s)
-  final/result.mp4
-       │
-       ▼  [HiggsAudio TTS readback — optional]
+```bash
+python scripts/run_text2hugs.py --prompt "a person jumps" --out_root ./output_text2hugs --subsample-k 4 --save_ply
 ```
 
-Total pipeline time: **≈444 s (≈7.4 min)** on RTX 3080 Ti.
+**Other options:** `--scene citron` changes the background, `--orbit-camera` circles the camera around the avatar, and `--dry_run` prints the commands without running them.
+`scripts/run_experiment.sh [audio] [extra flags]` runs the benchmarking setup we used: audio input, live stream only.
 
----
+## Command-line reference
 
-## Output Structure
+Run `python scripts/run_text2hugs.py --help` for the full list.
+
+<details>
+<summary><b>Input and prompt</b></summary>
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--prompt` | – | Text prompt. Omit when using speech input. |
+| `--audio-file PATH` | – | Transcribe a recorded audio file. |
+| `--speech-input` | off | Record from the local microphone (`--record-duration`, default 8 s; `--alsa-device`). |
+| `--browser-input` | off | Record from a web page instead (`--browser-port`, default 9876). |
+| `--whisper-model` | `base` | `tiny` / `base` / `small` / `medium` / `large` |
+| `--refine-prompt` | off | Extra LLM rewrite on top of the default normalization. |
+| `--ollama-model` | `llama3.2` | Ollama model used for normalization. |
+| `--speech-output` / `--tts-save-wav PATH` | off | Read the result aloud with HiggsAudio v2, or save the audio to a file. |
+
+</details>
+
+<details>
+<summary><b>Motion and placement</b></summary>
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--mdm-model` | `mdm` | `mdm`, or `dip` (autoregressive; requires `--frame-pipeline`). |
+| `--seed` / `--steps` | `10` / `50` | MDM seed and diffusion steps. |
+| `--smpl-method` | `smplify` | `smplify` (~15 mm joint error, ~0.5 s/frame) or `ik` (~17–22 mm, ~1 ms/frame). |
+| `--smpl-iters` | `150` | SMPLify iterations; 25–50 gave the same accuracy in our tests. |
+| `--smpl-window` / `--smpl-warm-iters` | `16` / `16` | SMPLify batching in `--frame-pipeline` mode. |
+| `--center` | off | Zero-centre the root translation. |
+| `--tx` / `--ty` / `--tz` | `0` / `0` / `1.0` | Offsets after centring (`--tz` is depth in front of the camera). |
+| `--ground` | `1.0` | Snap the lowest foot height to this value. |
+
+</details>
+
+<details>
+<summary><b>Rendering and output</b></summary>
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--scene` | `bike` | `bike` / `citron` / `jogging` / `lab` / `parkinglot` / `seattle` |
+| `--bg_color` | `white` | Background for human-only renders. |
+| `--save_ply` | off | Export per-frame Gaussian splats (~100 MB per frame). |
+| `--subsample-k` | `1` | Keep every k-th frame (`1`, `2` or `4`). |
+| `--orbit-camera` / `--orbit-dist` | off / `3.0` | Circle the camera around the avatar. |
+| `--stream-live` | off | Live WebRTC preview at `http://127.0.0.1:9080/hugs_stream`. |
+| `--stream-only` | off | Stream only; write no PNG, PLY or MP4 files. |
+| `--stream-host` / `--stream-port` | `127.0.0.1` / `9977` | Address of the broker. |
+
+</details>
+
+<details>
+<summary><b>Performance and pipeline</b></summary>
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--overlap` | off | Start MDM and HUGS at t=0 so model loading overlaps the earlier stages. |
+| `--frame-pipeline` | off | Stream stages 3→4→5 frame by frame (requires `--overlap`). |
+| `--save-intermediate` | off | Also save the stage-4 `.npz` files to disk so they can be reused. |
+| `--dry_run` | off | Print the commands without running them. |
+
+</details>
+
+<details>
+<summary><b>Paths</b> (defaults assume the layout from the installation steps)</summary>
+
+| Flag | Description |
+|------|-------------|
+| `--mdm_repo` | MDM fork checkout (default `~/motion-diffusion-model`). |
+| `--hugs_repo` | This repository. |
+| `--mdm_py` / `--hugs_py` | Python interpreters of the `mdm` and `hugs` conda envs. |
+
+</details>
+
+## Outputs
 
 ```
 output_text2hugs/<timestamp>_<prompt>/
-├── mdm_out/
-│   ├── mdm.log
-│   └── extract_smpl.log
-├── smpl_npz/
-│   └── hugs_smpl_original.npz       # Raw SMPL from MDM (Y-up coordinate space)
-├── rotated_npz/
-│   └── hugs_smpl_upright.npz        # Converted to HUGS Z-up space
+├── final/result.mp4             # rendered video (not written with --stream-only)
+├── final/anim_ply/              # per-frame splats (only with --save_ply)
+├── mdm_out/                     # MDM output and logs
+├── smpl_npz/, rotated_npz/      # stage-4 motion files (only with --save-intermediate)
 ├── hugs_logs/
-│   └── hugs.log
-├── final/
-│   ├── result.mp4
-│   └── anim_ply/                    # Per-frame posed .ply files (if --save_ply)
-├── benchmark_timing.json            # Per-stage wall-clock timing
-├── benchmark_timing.csv
-└── run_record.json                  # Full run metadata and parameters
+│   ├── hugs.log
+│   └── frame_timing.csv         # render timing for every frame
+├── benchmark_timing.{csv,json}  # per-stage time, CPU, RAM, I/O and GPU usage
+└── run_record.json              # all parameters of the run
 ```
 
----
+## Results from the paper
 
-## Experimental Results (from the paper)
+<details open>
+<summary><b>LLM prompt normalization (Table 3)</b>: cosine similarity of <code>all-MiniLM-L6-v2</code> embeddings</summary>
 
-### LLM Prompt Normalization (Table 3)
-
-Cosine similarity between raw Whisper transcripts and LLM-normalized prompts
-using `all-MiniLM-L6-v2` sentence embeddings:
-
-| Raw Input | Normalized Prompt | Similarity |
-|-----------|-------------------|------------|
+| Raw Whisper transcript | Normalized prompt | Similarity |
+|---|---|---|
 | generate a person jumping | a person jumping | 0.854 |
 | show me someone running | a person running | 0.683 |
 | show me a young man do a squat | a person doing a squat | 0.696 |
 | can you do a dancing? | a person dancing | 0.688 |
 | uh, like someone kind of doing a happy dance | a person doing a happy dance | 0.704 |
 | like, you know, someone stretching their arms | a person stretching their arms | 0.792 |
-| **Overall Average** | | **0.736** |
+| **Average** | | **0.736** |
 
-### Coordinate Alignment (Table 4)
+</details>
 
-| r_x | r_z | θ_tilt | f_y | Visual outcome |
-|-----|-----|--------|-----|----------------|
-| 0° | 90° | 90° | 0 | Avatar lying on side, facing sideways |
-| +90° | 0° | 0° | −1 | Avatar standing, facing **away** from camera |
-| 0° | +180° | 90° | 0 | Avatar lying on side, facing sideways |
-| **+90°** | **+180°** | **0°** | **+1** | **Avatar standing, facing camera ✓** |
+<details>
+<summary><b>Coordinate alignment (Table 4)</b></summary>
 
-### Pipeline Latency (Figure 5, RTX 3080 Ti)
+| r_x | r_z | Result |
+|---|---|---|
+| 0° | 90° | lying on side |
+| +90° | 0° | standing, facing away |
+| 0° | +180° | lying on side |
+| **+90°** | **+180°** | **standing, facing the camera ✓** |
 
-| Stage | Mean Time | % of Total |
-|-------|-----------|------------|
-| 1. MDM Motion Generation | 13.6 s | 3.1% |
-| 2. SMPL Parameter Extraction | 49.6 s | 11.2% |
-| 3. Coordinate Rotation | 0.15 s | <1% |
-| 4. HUGS Rendering | 369.6 s | **83.2%** |
-| 5. Video & PLY Extraction | 11.2 s | 2.5% |
-| **Total** | **≈444 s (≈7.4 min)** | |
+</details>
 
-### Storage and Streaming Under Subsampling (Table 5)
+<details>
+<summary><b>Pipeline latency (Figure 5, RTX 3080 Ti)</b></summary>
 
-Per-frame `.ply` ≈ 101.7 MB; 120-frame sequence at 20 fps:
+| Stage | Mean time | Share |
+|---|---|---|
+| MDM motion generation | 13.6 s | 3.1 % |
+| SMPL parameter extraction | 49.6 s | 11.2 % |
+| Coordinate rotation | 0.15 s | <1 % |
+| HUGS rendering | 369.6 s | **83.2 %** |
+| Video and PLY export | 11.2 s | 2.5 % |
+| **Total** | **≈444 s** | |
 
-| Strategy | k | Frames | Total Size | Render Time | Bandwidth |
-|----------|---|--------|------------|-------------|-----------|
-| Baseline | 1 | 120 | 12.2 GB | 570.5 s | 16.3 Gbps |
-| Subsampling | 2 | 60 | 6.1 GB | 215.0 s | 8.1 Gbps |
-| **Subsampling** | **4** | **30** | **3.0 GB** | **124.3 s** | **~4.0 Gbps** |
+Since the paper, stage overlap, per-frame streaming and dropping an unused preview render have sped things up. On the same GPU, one audio clip run with `--overlap --frame-pipeline` took **≈44 s end to end**.
 
-At k=4: **4× reduction** in storage and render time with no loss in motion coverage (client reconstructs intermediate poses via linear interpolation).
+</details>
 
----
+<details>
+<summary><b>Storage and streaming under keyframe subsampling (Table 5)</b>: 120 frames at 20 fps, ≈101.7 MB per frame</summary>
 
-## Repository Structure
+| k | Frames | Size | Render time | Bandwidth |
+|---|---|---|---|---|
+| 1 | 120 | 12.2 GB | 570.5 s | 16.3 Gbps |
+| 2 | 60 | 6.1 GB | 215.0 s | 8.1 Gbps |
+| **4** | **30** | **3.0 GB** | **124.3 s** | **≈4.0 Gbps** |
+
+</details>
+
+## Repository layout
 
 ```
-modular-3dgs-avatar-pipeline/
-├── main.py                          # HUGS training/rendering entry point
-├── export_hugs_to_ply.py            # Export HUGS model to .ply
-├── benchmark_gaussians.py           # Gaussian count vs render-time analysis
-├── compose_multiple_humans.py       # Multi-human scene composition
-│
 ├── scripts/
-│   ├── run_text2hugs.py             # End-to-end pipeline orchestrator
-│   ├── rotate_hugs_motion_v2.py     # Standalone coordinate rotation utility
-│   ├── speech_io.py                 # Whisper STT + HiggsAudio TTS + LLM normalization
-│   ├── evaluate.py                  # Quantitative evaluation metrics
-│   ├── evaluate_llm_normalization.py# LLM normalization similarity evaluation
-│   ├── plot_llm_normalization.py    # Plot Table 3 results
-│   ├── plot_pipeline_latency_v2.py  # Plot Figure 5 latency breakdown
-│   ├── plot_subsampling.py          # Plot Table 5 subsampling cost
-│   ├── benchmark_root_drift.py      # Root translation drift benchmark
-│   ├── conda_setup.sh               # Create the hugs conda environment
-│   └── prepare_data_models.sh       # Download NeuMan dataset + HUGS checkpoints
-│
-├── cfg_files/
-│   ├── release/neuman/              # Standard HUGS rendering configs
-│   └── ablation/neuman/             # Ablation study configs
-│
-├── data/
-│   ├── smpl/                        # SMPL body model files (manual download required)
-│   │   ├── SMPL_NEUTRAL.pkl
-│   │   ├── SMPL_MALE.pkl
-│   │   └── SMPL_FEMALE.pkl
-│   ├── neuman/dataset/              # NeuMan dataset (downloaded by prepare_data_models.sh)
-│   └── custom_motions/              # Example pre-computed motion NPZ files
-│
-├── output/
-│   └── pretrained_models/           # HUGS checkpoints (downloaded by prepare_data_models.sh)
-│       └── <scene>/human_final.pth  + scene_final.pth
-│
-└── hugs/                            # HUGS model code (from apple/ml-hugs)
-    ├── cfg/                         # Config and constants (SMPL_PATH, NEUMAN_PATH)
-    ├── datasets/                    # NeuMan dataset loader
-    ├── models/                      # HUGS model, SMPL layer, triplane MLP
-    ├── renderer/                    # Gaussian renderer
-    ├── trainer/                     # Training loop
-    └── utils/                       # Rotation, image, graphics utilities
+│   ├── run_text2hugs.py          # ★ end-to-end pipeline
+│   ├── speech_io.py              # Whisper STT, LLM normalization, HiggsAudio TTS
+│   ├── rotate_hugs_motion_v2.py  # MDM → HUGS coordinate rotation
+│   ├── gst_stream_server.py      # broker for stage hand-off and the live stream
+│   ├── pipeline_bus.py           # client used by the stages to talk to the broker
+│   ├── pipeline_profiling.py     # per-stage timing and resource sampling
+│   ├── start_streaming.sh        # starts the broker and MediaMTX
+│   ├── run_experiment.sh         # benchmarking wrapper
+│   ├── evaluate*.py, benchmark_root_drift.py
+│   ├── plot_*.py                 # paper figures
+│   └── conda_setup.sh, prepare_data_models.sh
+├── hugs/                         # HUGS model code (from apple/ml-hugs, with streaming additions)
+├── cfg_files/                    # HUGS configs
+├── tools/mediamtx/               # MediaMTX config (binary downloaded separately)
+├── audio_inputs/                 # sample speech prompts
+├── data/custom_motions/          # sample motion files
+├── figs/                         # generated figures
+├── docs/LIVE_STREAMING.md        # live-stream design notes
+├── main.py                       # HUGS entry point
+└── benchmark_gaussians.py, export_hugs_to_ply.py, compose_multiple_humans.py
 ```
-
----
 
 ## Troubleshooting
 
-**`AssertionError: Path data/smpl/SMPL_NEUTRAL.pkl does not exist`**
-→ Complete Step 5. SMPL files must be downloaded manually from [smpl.is.tue.mpg.de](https://smpl.is.tue.mpg.de) (free registration required).
-
-**`ModuleNotFoundError: No module named 'ollama'`**
-→ Run `conda activate hugs && pip install ollama` (Step 4, item 3).
-
-**`❌ MDM repository not found: ~/motion-diffusion-model`**
-→ Either create the symlink from Step 1 (`ln -s /path/to/motion-diffusion-model ~/motion-diffusion-model`) or always pass `--mdm_repo /path/to/motion-diffusion-model`.
-
-**`FileNotFoundError: hugs_smpl_original.npz not produced`**
-→ Check `mdm_out/extract_smpl.log`. Verify `sample/extract_smpl_params.py` exists inside the MDM repo.
-
-**`❌ --speech-input requires openai-whisper`**
-→ Run `conda activate hugs && pip install openai-whisper sounddevice scipy` (Step 7).
-
-**Avatar is horizontal / sideways in output video**
-→ The coordinate rotation was not applied. Ensure `--center` is passed and the rotation script ran without errors. Check `rotated_npz/rotate.log`.
-
----
-
-## Related Work
-
-| Model | Role in Pipeline | Reference |
-|-------|-----------------|-----------|
-| [HUGS](https://github.com/apple/ml-hugs) | 3DGS avatar rendering | Kocabas et al., CVPR 2024 |
-| [MDM](https://github.com/GuyTevet/motion-diffusion-model) | Text-to-motion generation | Tevet et al., arXiv 2022 |
-| [OpenAI Whisper](https://github.com/openai/whisper) | Speech-to-text | Zezario et al., ICME 2024 |
-| [HiggsAudio v2](https://github.com/boson-ai/higgs-audio) | Text-to-speech readback | Boson AI |
-| [Ollama / llama3.2](https://ollama.com) | LLM prompt normalization | Touvron et al., 2023 |
-| [SMPL](https://smpl.is.tue.mpg.de/) | Parametric human body model | Loper et al., TOG 2015 |
-| [GaussianAvatar](https://huliangxiao.github.io/GaussianAvatar) | 3DGS human avatar | Hu et al., CVPR 2024 |
-| [SplattingAvatar](https://initialneil.github.io/SplattingAvatar) | 3DGS human avatar | Shao et al., CVPR 2024 |
-| [MotionDiffuse](https://mingyuan-zhang.github.io/projects/MotionDiffuse.html) | Text-to-motion | Zhang et al., TPAMI 2024 |
-| [EMAGE](https://pantomatrix.github.io/EMAGE/) | Co-speech gesture generation | Liu et al., CVPR 2024 |
-
----
+| Symptom | Fix |
+|---|---|
+| `❌ Pipeline bus/broker not reachable` | Run `./scripts/start_streaming.sh`. Its logs are in `logs/`. |
+| `Path data/smpl/SMPL_NEUTRAL.pkl does not exist` | Install the SMPL files (installation step 6). |
+| `❌ MDM repository not found` | Create the `~/motion-diffusion-model` symlink, or pass `--mdm_repo`. |
+| `hugs_smpl_original.npz not produced` | Check `mdm_out/extract_smpl.log`, and make sure you cloned the MDM **fork**. |
+| `No module named 'ollama'` / LLM step fails | `pip install ollama` in `hugs`, then check that `ollama list` shows `llama3.2`. |
+| `--speech-input requires openai-whisper` | Install the speech dependencies (installation step 8). |
+| Avatar lying down or facing away | The RX=+90°, RZ=+180° rotation was skipped or applied twice. Check `rotated_npz/rotate.log`. |
+| Browser stream stays black or "not found" | See [docs/LIVE_STREAMING.md](docs/LIVE_STREAMING.md#troubleshooting). |
 
 ## Citation
-
-If you use this code in your research, please cite our paper:
 
 ```bibtex
 @inproceedings{leesaksakul2026modular,
@@ -612,37 +393,31 @@ If you use this code in your research, please cite our paper:
 }
 ```
 
-Please also cite the underlying models:
+Please also cite [HUGS](https://arxiv.org/abs/2311.17910) and [MDM](https://arxiv.org/abs/2209.14916):
 
 ```bibtex
 @inproceedings{kocabas2024hugs,
   title     = {{HUGS}: Human Gaussian Splats},
-  author    = {Kocabas, Muhammed and Chang, Jen-Hao Rick and Gabriel, James
-               and Tuzel, Oncel and Ranjan, Anurag},
+  author    = {Kocabas, Muhammed and Chang, Jen-Hao Rick and Gabriel, James and Tuzel, Oncel and Ranjan, Anurag},
   booktitle = {CVPR},
-  year      = {2024},
-  url       = {https://arxiv.org/abs/2311.17910}
+  year      = {2024}
 }
 
 @article{tevet2022human,
   title   = {Human Motion Diffusion Model},
-  author  = {Tevet, Guy and Raab, Sigal and Gordon, Brian and Shafir, Yonatan
-             and Cohen-Or, Daniel and Bermano, Amit Hacohen},
+  author  = {Tevet, Guy and Raab, Sigal and Gordon, Brian and Shafir, Yonatan and Cohen-Or, Daniel and Bermano, Amit Hacohen},
   journal = {arXiv preprint arXiv:2209.14916},
   year    = {2022}
 }
 ```
 
----
-
-## Licenses
+## License
 
 | Component | License |
-|-----------|---------|
-| Pipeline scripts (`scripts/`) | MIT — see [LICENSE_PIPELINE](LICENSE_PIPELINE) |
-| HUGS model code (`hugs/`) | Apple Sample Code License — see [LICENSE](LICENSE) |
-| Gaussian-splatting kernel | Inria / MPII — **research use only** |
-| SMPL body model | MPI non-commercial research license |
-| Third-party dependencies | See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) |
+|---|---|
+| Pipeline code (`scripts/`) | MIT, see [LICENSE_PIPELINE](LICENSE_PIPELINE) |
+| HUGS code (`hugs/`) | Apple Sample Code License, see [LICENSE](LICENSE) |
+| Gaussian-splatting kernels, SMPL | Non-commercial research use only |
+| Everything else | See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) |
 
-> The HUGS model code and Gaussian-splatting kernel are licensed for **non-commercial research use only**.
+**Acknowledgements:** [HUGS](https://github.com/apple/ml-hugs), [MDM](https://github.com/GuyTevet/motion-diffusion-model), [Whisper](https://github.com/openai/whisper), [Ollama](https://ollama.com), [HiggsAudio](https://github.com/boson-ai/higgs-audio), [MediaMTX](https://github.com/bluenviron/mediamtx), [SMPL](https://smpl.is.tue.mpg.de/).

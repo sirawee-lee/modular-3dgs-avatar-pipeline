@@ -6,8 +6,8 @@
 #      HUGS frames to MediaMTX for --stream-live, AND (as of the pipeline-bus
 #      work) relays every stage's data hand-off (MDM motion -> SMPL params ->
 #      rotated motion -> HUGS) by default -- see scripts/pipeline_bus.py.
-#      run_text2hugs.py fails fast at startup if this isn't reachable, unless
-#      run with --save-intermediate (which still uses files, not the bus).
+#      run_text2hugs.py fails fast at startup if this isn't reachable
+#      (always; --save-intermediate only adds on-disk copies, it still uses the bus).
 #
 # Safe to run more than once: if a process is already running, it's left
 # alone rather than started again. Run this once before any

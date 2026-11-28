@@ -1,9 +1,14 @@
 # Live Streaming (`--stream-live`)
 
 Watch the HUGS avatar animate in a browser **while it renders**, instead of
-waiting for the whole clip and opening the finished `.mp4`. This is
-additional to the normal pipeline — `result.mp4` is still produced exactly
-as before, streaming just gives you a live preview in parallel.
+waiting for the whole clip and opening the finished `.mp4`. `result.mp4` is
+still written as usual, unless you pass `--stream-only`, which streams only
+and writes nothing to disk.
+
+The same broker (`scripts/gst_stream_server.py`) also carries the data that
+the pipeline stages hand to each other (see `scripts/pipeline_bus.py`). So
+`./scripts/start_streaming.sh` must be running for **every** pipeline run,
+not only for `--stream-live`.
 
 ```
 scripts/run_text2hugs.py (hugs env)
@@ -28,7 +33,7 @@ in the `gstreamer` env, while HUGS itself only lives in the `hugs` env — see
 ## Quick start
 
 ```bash
-cd /home/sigma/modular-3dgs-avatar-pipeline
+cd modular-3dgs-avatar-pipeline
 
 # 1. Start the two background servers (safe to re-run — skips what's already up)
 ./scripts/start_streaming.sh
@@ -37,7 +42,8 @@ cd /home/sigma/modular-3dgs-avatar-pipeline
 #    http://127.0.0.1:9080/hugs_stream
 
 # 3. Run any pipeline with --stream-live added
-/home/sigma/anaconda3/envs/hugs/bin/python scripts/run_text2hugs.py \
+conda activate hugs
+python scripts/run_text2hugs.py \
   --prompt "a person waving" \
   --out_root ./output_text2hugs \
   --stream-live
@@ -124,9 +130,10 @@ don't fully trust.
 
 ## Known limitations / ideas for later
 
-- **Camera is fixed per scene.** The camera path for every frame is decided
-  upfront by the scene config (`cfg_files/release/neuman/...`), not
-  something a viewer can steer live. True free-camera control would need a
+- **The camera can't be steered live.** The camera path for every frame is
+  decided up front, either by the scene config (`cfg_files/release/neuman/...`)
+  or by the preset circle of `--orbit-camera`. A viewer can't move it during
+  the stream. True free-camera control would need a
   browser → server channel (WebSocket/DataChannel) carrying the requested
   pose, and would change HUGS rendering from "render the whole planned clip"
   to "render whichever frame was just requested" — a materially bigger
@@ -147,4 +154,5 @@ don't fully trust.
 | `scripts/gst_stream_server.py` | `gstreamer` env | Owns the actual GStreamer pipeline: encoding, the status overlay, the persistent RTSP publish, the idle-loop and flash logic (`WebrtcFeeder`). |
 | `tools/mediamtx/mediamtx.yml` | — | MediaMTX config: RTSP-in on 8554, WebRTC-out on 9080. |
 | `scripts/start_streaming.sh` | shell | Convenience launcher for both background servers. |
+| `scripts/pipeline_bus.py` | any env | Client API the pipeline stages use to pass data through the broker instead of files. |
 | `hugs/trainer/gs_trainer.py` | `hugs` env | The HUGS animate loop — where each frame is rendered and immediately handed to `FrameStreamClient.push_frame()`. |
