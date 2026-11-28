@@ -361,7 +361,7 @@ def finish_command(h: Launched) -> bool:
         if returncode != 0:
             raise subprocess.CalledProcessError(returncode, h.cmd)
 
-        print(f"✓ Command succeeded")
+        print("✓ Command succeeded")
         return True
 
     except subprocess.CalledProcessError as e:
@@ -1034,7 +1034,7 @@ Examples:
     # text input.
     # ====================
     bench.start(1, "Speech to text")
-    print(f"\n[1/5] Speech-to-text...")
+    print("\n[1/5] Speech-to-text...")
     stt_source = None
     # In-process (no subprocess), so time.process_time() -- not RUSAGE_CHILDREN
     # -- is the right CPU-time measurement here; it already sums user+sys, so
@@ -1116,7 +1116,7 @@ Examples:
     # optional --refine-prompt extra cleanup on top.
     # ====================
     bench.start(2, "LLM input generator")
-    print(f"\n[2/5] LLM input generator...")
+    print("\n[2/5] LLM input generator...")
     if _SPEECH_AVAILABLE:
         import speech_io as _sio
         _sio.last_llm_timing["load_s"] = 0.0
@@ -1186,7 +1186,7 @@ Examples:
     # trajectory (skeleton) via motion diffusion, Y-up.
     # ====================
     bench.start(3, "Motion generator", launched_perf=pre['mdm'].launch_perf if overlap else None)
-    print(f"\n[3/5] Motion generator (MDM)...")
+    print("\n[3/5] Motion generator (MDM)...")
     # Absolute epoch timestamp for stage 5's per-frame timing (frame_timing.csv):
     # each frame's "time since MDM started" column is wall-clock(frame) - this.
     if not overlap:
@@ -1250,7 +1250,7 @@ Examples:
     # bench entry via merge_phase_dicts/merge_resource_summaries.
     # ====================
     bench.start(4, "Coordinate converter", launched_perf=pre['conv'].launch_perf if frame_mode else None)
-    print(f"\n[4/5] Coordinate converter (SMPL fit + rotate)...")
+    print("\n[4/5] Coordinate converter (SMPL fit + rotate)...")
 
     target_npz = smpl_npz_dir / "hugs_smpl_original.npz"
     extract_log = mdm_out_dir / "extract_smpl.log"
@@ -1449,7 +1449,7 @@ Examples:
         )
 
     else:
-        print(f"[DRY RUN] Would run extract_smpl_params.py + rotate_hugs_motion_v2.py (via pipeline bus)")
+        print("[DRY RUN] Would run extract_smpl_params.py + rotate_hugs_motion_v2.py (via pipeline bus)")
         if args.save_intermediate:
             print(f"[DRY RUN] Would also archive to: {target_npz}, {rotated_npz}")
         bench.end(status='skipped')
@@ -1464,7 +1464,7 @@ Examples:
     # than as a later step over the finished file.
     # ====================
     bench.start(5, "3DGS generator", launched_perf=pre['hugs'].launch_perf if overlap else None)
-    print(f"\n[5/5] 3DGS generator (HUGS render)...")
+    print("\n[5/5] 3DGS generator (HUGS render)...")
 
     scene_cfg = SCENE_CONFIGS[args.scene]
 

@@ -186,14 +186,14 @@ def record_via_browser(port: int = 9876) -> Path:
     except Exception:
         local_ip = '0.0.0.0'
 
-    print(f"\n[STT] Open this URL in your LOCAL browser (on your own device):")
+    print("\n[STT] Open this URL in your LOCAL browser (on your own device):")
     print(f"[STT]   http://{local_ip}:{port}")
-    print(f"[STT] Record your motion prompt and click Stop when done.")
-    print(f"[STT] Waiting for audio upload...")
+    print("[STT] Record your motion prompt and click Stop when done.")
+    print("[STT] Waiting for audio upload...")
 
     received.wait()
     server.shutdown()
-    print(f"[STT] Audio received from browser.")
+    print("[STT] Audio received from browser.")
     return result['path']
 
 
